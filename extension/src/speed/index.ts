@@ -432,6 +432,11 @@ function onMediaEvent(e: Event) {
       if (e.type === 'play' && m.currentTime < 1) s.loadedAt = Date.now();
       adopt(m);
       if (e.type === 'play') startRamp();
+      refreshOverlays();
+      break;
+    case 'pause':
+    case 'emptied':
+      refreshOverlays();
       break;
     case 'ratechange': {
       const rate = m.playbackRate;
@@ -672,6 +677,42 @@ let toldConflict = false;
 
 // ---------- overlay ----------
 
+/** Every overlay on the page, so overlapping ones can defer to each other. */
+const controllers = new Set<Controller>();
+function refreshOverlays() {
+  for (const c of controllers) c.update();
+}
+
+/** Share of the smaller rect covered by the other one (0–1). */
+function overlap(a: DOMRect, b: DOMRect) {
+  const w = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+  const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+  if (w <= 0 || h <= 0) return 0;
+  return (w * h) / Math.min(a.width * a.height, b.width * b.height);
+}
+
+/**
+ * Players often keep a second <video> in the same spot: an ad, a hover
+ * preview, the next clip of a double-buffered stream, or one left behind
+ * after a swap. Only the video you're watching keeps its overlay; one that
+ * is hidden or too small shows none.
+ */
+function outranked(m: HTMLVideoElement) {
+  if (!m.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return true;
+  const r = m.getBoundingClientRect();
+  if (r.width < 160 || r.height < 90) return true;
+  const mine = prominence(m, recent.indexOf(m));
+  for (const c of controllers) {
+    const other = c.video;
+    if (other === m || !other.isConnected || (!other.currentSrc && !other.srcObject)) continue;
+    const o = other.getBoundingClientRect();
+    if (o.width < 160 || o.height < 90 || overlap(r, o) < 0.5) continue;
+    if (!other.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    if (prominence(other, recent.indexOf(other)) > mine) return true;
+  }
+  return false;
+}
+
 const CSS = `
 :host { all: initial; position: absolute; z-index: 2147483000; top: 0; left: 0; width: 0; height: 0; }
 .ctl {
@@ -764,7 +805,12 @@ class Controller {
   private label: string | null = null;
   private labelTimer: ReturnType<typeof setTimeout> | undefined;
 
+  get video() {
+    return this.media;
+  }
+
   constructor(private media: HTMLVideoElement) {
+    controllers.add(this);
     this.host = document.createElement('div');
     this.host.className = 'bt-speed-controller';
     const root = (this.root = this.host.attachShadow({ mode: 'open' }));
@@ -847,13 +893,15 @@ class Controller {
     // Turned off here: leave nothing on the page.
     if (!this.media.isConnected || !active) {
       this.host.remove();
+      if (!this.media.isConnected) controllers.delete(this);
       return;
     }
     if (!this.host.isConnected) this.mount();
     const rate = this.media.playbackRate;
     this.speed.textContent = this.label ?? fmtRateDisplay(rate, settings.speedDecimals);
     this.ctl.style.opacity = String(settings.opacity);
-    const hidden = !active || hiddenAll || vscPresent() || (!this.media.currentSrc && !this.media.srcObject);
+    const hidden =
+      !active || hiddenAll || vscPresent() || (!this.media.currentSrc && !this.media.srcObject) || outranked(this.media);
     this.ctl.classList.toggle('hidden', hidden);
     if (this.panelInputs) {
       const { slider, input, chips, warn, rampToggle, rampText } = this.panelInputs;
@@ -881,7 +929,7 @@ class Controller {
 
   /** Briefly show a hidden overlay so key presses get feedback. */
   blink(ms = 1000) {
-    if (!hiddenAll || !active) return;
+    if (!hiddenAll || !active || outranked(this.media)) return;
     this.ctl.classList.remove('hidden');
     this.ctl.classList.add('flash');
     clearTimeout(this.flashTimer);
@@ -1031,11 +1079,11 @@ function applySettings(s: SpeedSettings) {
   document.documentElement?.toggleAttribute('data-bt-speed-off', !active);
   if (s.ramp && active) startRamp();
   else stopRamp();
-  for (const m of recent) stateOf(m).controller?.update();
+  refreshOverlays();
 }
 
 async function start() {
-  for (const type of ['loadstart', 'loadedmetadata', 'play', 'ratechange']) {
+  for (const type of ['loadstart', 'loadedmetadata', 'play', 'pause', 'emptied', 'ratechange']) {
     document.addEventListener(type, onMediaEvent, true);
   }
   // Media inside shadow DOM announce themselves (speed-main.js).
