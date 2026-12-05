@@ -4,6 +4,9 @@ All notable changes to BetterTube. Versions follow [Semantic Versioning](https:/
 
 ## [Unreleased]
 
+### Fixed
+- **Two speed overlays on one video.** When a player keeps a second video in the same spot (an ad, a preview, a double-buffered stream, or one left behind after a swap), only the video you're watching shows its overlay now. Hidden leftover videos get none, and separate videos side by side still get one each.
+
 ## [0.7.0] — 2026-11-04
 
 ### Added
