@@ -6,6 +6,7 @@ All notable changes to BetterTube. Versions follow [Semantic Versioning](https:/
 
 ### Fixed
 - **Two speed overlays on one video.** When a player keeps a second video in the same spot (an ad, a preview, a double-buffered stream, or one left behind after a swap), only the video you're watching shows its overlay now. Hidden leftover videos get none, and separate videos side by side still get one each.
+- **Using the speed overlay paused the video on some sites.** Players that listen for clicks, presses, focus or keys on the whole page, or before the click reaches the overlay, treated a click on `+`, a speed chip, the slider, the speed box or dragging the overlay as a click on the video. Hover-to-play videos paused as soon as the pointer moved onto the overlay. Now the page never sees anything that happens inside the overlay, and to a hover player the pointer stays on the video until it really leaves. The overlay's buttons no longer take keyboard focus, so the player's own keys keep working, and the release of a speed shortcut key is hidden from the page along with the press. Checked against Plyr, Video.js, MediaElement, Clappr and eight custom player designs (`tests/players.mjs`).
 
 ## [0.7.0] — 2026-11-04
 

@@ -576,6 +576,7 @@ function onKey(e: KeyboardEvent) {
     if (mediaInOtherFrames) {
       e.preventDefault();
       e.stopImmediatePropagation();
+      ownKeys.add(e.code);
       track('shortcut_relayed');
       try {
         void chrome.runtime.sendMessage({ type: 'speed:relay', code: e.code }).catch(() => {});
@@ -587,6 +588,7 @@ function onKey(e: KeyboardEvent) {
   }
   e.preventDefault();
   e.stopImmediatePropagation();
+  ownKeys.add(e.code);
   runShortcut(sc, m);
 }
 
@@ -674,6 +676,139 @@ function announceHasMedia(m?: HTMLMediaElement) {
 
 const vscPresent = () => !!document.querySelector('.vsc-controller');
 let toldConflict = false;
+
+// ---------- keeping the page out of the overlay ----------
+//
+// Players react to presses, clicks, hovers, focus and keys anywhere inside
+// them, often in the capture phase on the player or the document, which runs
+// before any listener on the overlay could stop the event. Clicking "+" would
+// then also pause the video. So events inside an overlay are stopped at the
+// first stop of all, a window capture listener added before any page script
+// runs, and the overlay's own handlers (registered with on()) are run from
+// there. Native behaviour (typing, dragging the slider) is untouched, because
+// nothing is preventDefault-ed.
+
+type Handler = (e: Event) => void;
+/** Overlay host → its controller. */
+const overlayOf = new Map<EventTarget, Controller>();
+const handlers = new WeakMap<EventTarget, Map<string, Set<Handler>>>();
+
+function on(el: EventTarget, type: string, fn: Handler) {
+  let byType = handlers.get(el);
+  if (!byType) handlers.set(el, (byType = new Map()));
+  let set = byType.get(type);
+  if (!set) byType.set(type, (set = new Set()));
+  set.add(fn);
+}
+function off(el: EventTarget, type: string, fn: Handler) {
+  handlers.get(el)?.get(type)?.delete(fn);
+}
+
+// Wheel is left out: a non-passive wheel listener on the window would slow
+// down scrolling on every page; the overlay stops it itself.
+const SHIELDED = [
+  'click', 'dblclick', 'auxclick', 'contextmenu',
+  'pointerdown', 'pointerup', 'pointercancel', 'pointermove', 'pointerover', 'pointerout', 'pointerenter', 'pointerleave',
+  'gotpointercapture', 'lostpointercapture',
+  'mousedown', 'mouseup', 'mousemove', 'mouseover', 'mouseout', 'mouseenter', 'mouseleave',
+  'touchstart', 'touchend', 'touchmove', 'touchcancel',
+  'keydown', 'keyup', 'keypress', 'beforeinput', 'input',
+  'focus', 'blur', 'focusin', 'focusout', 'selectstart', 'dragstart',
+];
+const OUT = new Set(['mouseout', 'mouseleave', 'pointerout', 'pointerleave', 'focusout', 'blur']);
+const IN = new Set(['mouseover', 'mouseenter', 'pointerover', 'pointerenter', 'focusin', 'focus']);
+
+/** A press began in an overlay: its click/release may land outside (after a drag). */
+let pressing = false;
+let pressTimer: ReturnType<typeof setTimeout> | undefined;
+/** The page element the pointer left to enter an overlay, per kind (mouse/pointer). */
+const leftFor: Record<'mouse' | 'pointer', Element | null> = { mouse: null, pointer: null };
+const kindOf = (type: string) => (type.startsWith('pointer') ? 'pointer' : 'mouse');
+
+function shield(e: Event) {
+  const path = e.composedPath();
+  const at = path.findIndex((n) => overlayOf.has(n));
+  const rel = (e as MouseEvent | FocusEvent).relatedTarget;
+  if (at < 0) {
+    // A release or click that belongs to a press that started in the overlay.
+    if (pressing && /^(click|auxclick|dblclick|mouseup|pointerup)$/.test(e.type)) {
+      e.stopImmediatePropagation();
+      if (e.type === 'click') e.preventDefault();
+      return;
+    }
+    if (!rel || !overlayOf.has(rel)) return;
+    // Moving between the page and an overlay. To the page, the pointer (or
+    // focus) never left the element it was on when it went over the overlay.
+    const target = e.target as Element;
+    if (OUT.has(e.type)) {
+      if (e.type === 'mouseout' || e.type === 'pointerout') leftFor[kindOf(e.type)] = target;
+      e.stopImmediatePropagation();
+    } else if (IN.has(e.type)) {
+      const left = e.type.startsWith('focus') ? null : leftFor[kindOf(e.type)];
+      // Back onto the element it left: it never knew. Elsewhere: a normal arrival.
+      if (e.type.startsWith('focus') || (left && left.contains(target))) e.stopImmediatePropagation();
+    }
+    return;
+  }
+  e.stopImmediatePropagation();
+  runOwn(e, path, at);
+  if (e.type === 'pointerdown' || e.type === 'mousedown') {
+    pressing = true;
+    clearTimeout(pressTimer);
+  } else if (e.type === 'pointerup' || e.type === 'pointercancel') {
+    clearTimeout(pressTimer);
+    pressTimer = setTimeout(() => (pressing = false), 50);
+  } else if ((e.type === 'mouseout' || e.type === 'pointerout') && rel instanceof Element && !overlayOf.has(rel)) {
+    // Off the overlay onto the page: if that's not where it came from, tell
+    // the element it came from that it was left, as the browser would have.
+    const kind = kindOf(e.type);
+    const left = leftFor[kind];
+    // Back onto where it came from: keep it, so that element's "over" is hidden too.
+    if (left?.isConnected && !left.contains(rel)) {
+      leftFor[kind] = null;
+      const m = e as MouseEvent;
+      const init = { clientX: m.clientX, clientY: m.clientY, screenX: m.screenX, screenY: m.screenY, relatedTarget: rel, composed: true };
+      const Ev = kind === 'pointer' ? PointerEvent : MouseEvent;
+      const pointer = kind === 'pointer' ? { pointerId: (e as PointerEvent).pointerId, pointerType: (e as PointerEvent).pointerType, isPrimary: true } : {};
+      left.dispatchEvent(new Ev(`${kind}out`, { ...init, ...pointer, bubbles: true }));
+      const host = path[at] as Element;
+      for (let n: Element | null = left; n && !n.contains(rel) && !n.contains(host); n = n.parentElement) {
+        n.dispatchEvent(new Ev(`${kind}leave`, { ...init, ...pointer, bubbles: false }));
+      }
+    }
+  }
+}
+
+/** Run the overlay's own handlers, innermost first, as bubbling would. */
+function runOwn(e: Event, path: EventTarget[], upTo: number) {
+  for (let i = 0; i <= upTo; i++) handlers.get(path[i])?.get(e.type)?.forEach((fn) => fn(e));
+}
+
+/** Events made inside the overlay that don't cross into the page (composed:
+ *  false, e.g. dispatched by a script) never reach the window: run them here. */
+function shieldLocal(root: ShadowRoot) {
+  for (const type of SHIELDED) {
+    root.addEventListener(type, (e) => {
+      if (!e.composed) runOwn(e, e.composedPath(), e.composedPath().length - 1);
+    });
+  }
+}
+
+/** Shortcut keys whose keydown was ours: their keyup is ours too. */
+const ownKeys = new Set<string>();
+
+function installShield() {
+  for (const type of SHIELDED) {
+    window.addEventListener(type, shield, { capture: true, passive: type.startsWith('touch') });
+  }
+  window.addEventListener(
+    'keyup',
+    (e) => {
+      if (ownKeys.delete(e.code)) e.stopImmediatePropagation();
+    },
+    true,
+  );
+}
 
 // ---------- overlay ----------
 
@@ -824,7 +959,7 @@ class Controller {
     const btn = (label: string, title: string, fn: () => void) => {
       const b = h('button', '', label);
       b.title = title;
-      b.addEventListener('click', fn);
+      on(b, 'click', fn);
       return b;
     };
     const step = (dir: 1 | -1) => () => {
@@ -853,11 +988,14 @@ class Controller {
     this.ctl.append(this.speed, btns);
     root.append(this.ctl);
 
-    // Keep clicks on the overlay away from the page (players toggle on click).
-    for (const type of ['click', 'dblclick', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart']) {
-      this.host.addEventListener(type, (e) => e.stopPropagation());
-    }
-    this.speed.addEventListener('pointerdown', (e) => this.dragOrClick(e));
+    // The page never sees events in here (see shield()). Buttons don't take
+    // focus either, so the player keeps its own keyboard shortcuts.
+    overlayOf.set(this.host, this);
+    shieldLocal(root);
+    on(this.ctl, 'mousedown', (e) => {
+      if ((e.composedPath()[0] as Element).tagName === 'BUTTON') e.preventDefault();
+    });
+    on(this.speed, 'pointerdown', (e) => this.dragOrClick(e as PointerEvent));
     this.ctl.addEventListener(
       'wheel',
       (e) => {
@@ -893,7 +1031,10 @@ class Controller {
     // Turned off here: leave nothing on the page.
     if (!this.media.isConnected || !active) {
       this.host.remove();
-      if (!this.media.isConnected) controllers.delete(this);
+      if (!this.media.isConnected) {
+        controllers.delete(this);
+        overlayOf.delete(this.host);
+      }
       return;
     }
     if (!this.host.isConnected) this.mount();
@@ -947,7 +1088,8 @@ class Controller {
     const top = this.ctl.offsetTop;
     let dragging = false;
     this.speed.setPointerCapture(e.pointerId);
-    const move = (ev: PointerEvent) => {
+    const move = (event: Event) => {
+      const ev = event as PointerEvent;
       const dx = ev.clientX - startX;
       const dy = ev.clientY - startY;
       if (!dragging && Math.hypot(dx, dy) < 4) return;
@@ -957,14 +1099,16 @@ class Controller {
       this.ctl.style.top = `${top + dy - 10}px`;
     };
     const up = () => {
-      this.speed.removeEventListener('pointermove', move);
+      off(this.speed, 'pointermove', move);
+      off(this.speed, 'pointerup', up);
+      off(this.speed, 'pointercancel', up);
       this.speed.classList.remove('dragging');
       if (!dragging) this.togglePanel();
       else track('overlay_moved');
     };
-    this.speed.addEventListener('pointermove', move);
-    this.speed.addEventListener('pointerup', up, { once: true });
-    this.speed.addEventListener('pointercancel', up, { once: true });
+    on(this.speed, 'pointermove', move);
+    on(this.speed, 'pointerup', up);
+    on(this.speed, 'pointercancel', up);
   }
 
   private togglePanel() {
@@ -985,7 +1129,7 @@ class Controller {
     slider.max = '4';
     slider.step = '0.05';
     slider.setAttribute('aria-label', 'Speed');
-    slider.addEventListener('input', () => {
+    on(slider, 'input', () => {
       userSetRate(this.media, Number(slider.value));
     });
     // Count a slider drag once, where it ends.
@@ -1002,14 +1146,13 @@ class Controller {
         userSetRate(this.media, v, 'overlay_input');
       }
     });
-    input.addEventListener('keydown', (e) => e.stopPropagation());
     const preferred = settings.shortcuts.filter((x) => x.action === 'preferred').map((x) => x.value);
     const rates = [...new Set([1, 1.25, 1.5, 2, ...preferred])].sort((a, b) => a - b).slice(0, 12);
     const chipsWrap = h('div', 'chips');
     const chips = rates.map((r) => {
       const c = h('button', 'chip', `${r}×`);
       c.dataset.rate = String(r);
-      c.addEventListener('click', () => {
+      on(c, 'click', () => {
         userSetRate(this.media, r, 'overlay_chip');
       });
       return c;
@@ -1028,7 +1171,7 @@ class Controller {
     const rampToggle = h('button', 'switch');
     rampToggle.setAttribute('role', 'switch');
     rampToggle.setAttribute('aria-label', 'Gradual speed-up');
-    rampToggle.addEventListener('click', () => {
+    on(rampToggle, 'click', () => {
       run('ramp', this.media, 0, 'overlay_panel');
       this.update();
     });
@@ -1039,7 +1182,7 @@ class Controller {
     // Stop for this video, or pause for a while.
     const holdKey = settings.shortcuts.find((x) => x.action === 'rampHoldVideo' && x.code);
     const hold = h('button', 'chip wide', `Stop for this video${holdKey ? ` (${keyLabel(holdKey.code)})` : ''}`);
-    hold.addEventListener('click', () => {
+    on(hold, 'click', () => {
       run('rampHoldVideo', this.media, 0, 'overlay_panel');
       this.update();
     });
@@ -1047,7 +1190,7 @@ class Controller {
     pauseRow.append(hold, h('span', 'ramp-pause-label', 'Pause for'));
     for (const mins of [5, 10, 30, 60]) {
       const c = h('button', 'chip', mins < 60 ? `${mins}m` : '1h');
-      c.addEventListener('click', () => {
+      on(c, 'click', () => {
         run('rampPauseFor', this.media, mins, 'overlay_panel');
         this.update();
       });
@@ -1100,6 +1243,7 @@ async function start() {
   );
   void joinFrameRelay();
   window.addEventListener('keydown', onKey, true);
+  installShield(); // after onKey (it handles shortcut keys first), before any page script
 
   INCOGNITO = await isIncognito();
   setTrackingOff(INCOGNITO);
