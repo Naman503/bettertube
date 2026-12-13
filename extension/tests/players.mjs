@@ -2,7 +2,7 @@
 // is a real web player (Plyr, Video.js, MediaElement, Clappr) or a custom one
 // built the way many sites are (click/press/hover/key handlers in every phase).
 // Every overlay action runs on every page; the video must keep playing.
-// Usage: npm run build && node tests/players.mjs [page-name ...]
+// Usage: npm run build && node tests/players.mjs [page-name | https://real.site/page ...]
 import { chromium } from 'playwright';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
@@ -19,6 +19,13 @@ const CDN = 'https://cdnjs.cloudflare.com/ajax/libs';
 const toggle = `const v = document.querySelector('video'); const t = () => (v.paused ? v.play() : v.pause());`;
 const box = `<div id="p" tabindex="0" style="position:relative;width:960px;height:540px;background:#000">
   <video src="/long.webm" style="width:100%;height:100%" muted></video></div>`;
+const guard = (on) => `const v = document.querySelector('video');
+  const P = HTMLMediaElement.prototype, rate = Object.getOwnPropertyDescriptor(P, 'playbackRate'), time = Object.getOwnPropertyDescriptor(P, 'currentTime');
+  window.__pageRate = 1; let lastSeek = -1e9;
+  Object.defineProperty(${on}, 'playbackRate', { configurable: true, get() { return rate.get.call(this); }, set(r) { window.__pageRate = r; rate.set.call(this, r); } });
+  Object.defineProperty(${on}, 'currentTime', { configurable: true, get() { return time.get.call(this); }, set(t) { lastSeek = performance.now(); time.set.call(this, t); } });
+  v.addEventListener('ratechange', () => { if (Math.abs(rate.get.call(v) - window.__pageRate) > 1e-6) v.pause(); });
+  v.addEventListener('seeking', () => { if (performance.now() - lastSeek > 1000) v.pause(); });`;
 const PAGES = {
   plyr: `<link rel="stylesheet" href="${CDN}/plyr/3.7.8/plyr.min.css"><div style="width:960px">
     <video id="v" src="/long.webm" muted playsinline></video></div>
@@ -40,8 +47,15 @@ const PAGES = {
   'keys-keyup': `${box}<script>${toggle} document.addEventListener('keyup', (e) => { if (['Space', 'KeyK', 'KeyS', 'KeyD', 'Enter'].includes(e.code)) t(); })</script>`,
   'hover-play': `${box}<script>${toggle} v.addEventListener('mouseleave', () => v.pause()); v.addEventListener('mouseenter', () => v.play())</script>`,
   'focus-out': `${box}<script>${toggle} document.getElementById('p').addEventListener('focusout', () => v.pause())</script>`,
+  // Players that wrap speed and position to keep their own state, and pause
+  // when either changes behind their back. Typing \`video.playbackRate = 2\` in
+  // the console goes through the wrapper; the extension must too.
+  'rate-guard': `${box}<script>${guard('v')}</script>`,
+  'rate-guard-prototype': `${box}<script>${guard('HTMLMediaElement.prototype')}</script>`,
 };
-const only = process.argv.slice(2);
+const only = process.argv.slice(2).filter((a) => !/^https?:/.test(a));
+const sites = process.argv.slice(2).filter((a) => /^https?:/.test(a));
+if (sites.length && !only.length) only.push('-'); // real sites only
 const ext = resolve('dist');
 const context = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir(), 'bt-players-')), {
   ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : { channel: 'chromium' }),
@@ -49,6 +63,12 @@ const context = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir()
   viewport: { width: 1280, height: 800 },
   args: [`--disable-extensions-except=${ext}`, `--load-extension=${ext}`, '--autoplay-policy=no-user-gesture-required'],
 });
+// USER_SETTINGS='{"forceSpeed":true,...}' runs with your own speed settings.
+if (process.env.USER_SETTINGS) {
+  let [sw] = context.serviceWorkers();
+  sw ??= await context.waitForEvent('serviceworker');
+  await sw.evaluate((s) => chrome.storage.sync.set({ speedController: JSON.parse(s) }), process.env.USER_SETTINGS);
+}
 await context.route(/^https:\/\/site\.example\//, (route) => {
   const url = new URL(route.request().url());
   if (url.pathname.endsWith('.webm')) return route.fulfill({ status: 200, contentType: 'video/webm', body: readFileSync(VIDEO) });
@@ -110,13 +130,20 @@ const ACTIONS = {
     await page.keyboard.press('KeyD');
     await page.keyboard.press('KeyS');
   },
+  'rewind and advance keys Z and X': async (page) => {
+    await page.evaluate(() => document.activeElement?.shadowRoot?.activeElement?.blur());
+    await page.keyboard.press('KeyX');
+    await page.keyboard.press('KeyZ');
+  },
 };
 
 let failed = 0;
-for (const name of Object.keys(PAGES)) {
-  if (only.length && !only.includes(name)) continue;
+for (const name of [...Object.keys(PAGES), ...sites]) {
+  const real = sites.includes(name);
+  if (!real && only.length && !only.includes(name)) continue;
   const page = await context.newPage();
-  await page.goto(`https://site.example/${name}`);
+  await page.goto(real ? name : `https://site.example/${name}`, real ? { waitUntil: 'networkidle' } : undefined);
+  if (real) await page.evaluate(() => document.querySelector('video')?.scrollIntoView({ block: 'center' }));
   try {
     await page.waitForFunction(() => {
       const v = document.querySelector('video');
@@ -150,15 +177,20 @@ for (const name of Object.keys(PAGES)) {
     }
     await page.waitForTimeout(500);
     const paused = await page.evaluate(() => window.__pauses > 0 || document.querySelector('video').paused);
-    const ok = !paused && !err;
+    // Pages that track the speed themselves must agree with the video.
+    const drift = await page.evaluate(() => {
+      const v = document.querySelector('video');
+      return window.__pageRate === undefined || Math.abs(window.__pageRate - v.playbackRate) < 1e-6 ? '' : `page thinks ${window.__pageRate}×, video plays ${v.playbackRate}×`;
+    });
+    const ok = !paused && !err && !drift;
     if (!ok) failed++;
-    rows.push(`  ${ok ? '✅' : '❌'} ${label}${paused ? ' — PAUSED' : ''}${err ? ` — ${err}` : ''}`);
+    rows.push(`  ${ok ? '✅' : '❌'} ${label}${paused ? ' — PAUSED' : ''}${drift ? ` — ${drift}` : ''}${err ? ` — ${err}` : ''}`);
   }
   console.log(`${name}\n${rows.join('\n')}`);
   await page.close();
 }
 // Hover players must still learn the pointer left, when it really leaves.
-{
+if (!only.length || only.includes('hover-play')) {
   const page = await context.newPage();
   await page.goto('https://site.example/hover-play');
   await page.waitForFunction(() => document.querySelector('video')?.readyState >= 2);

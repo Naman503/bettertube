@@ -33,6 +33,29 @@ proto.play = function (this: HTMLMediaElement, ...args: []) {
   return originalPlay.apply(this, args);
 };
 
+// Speed and position changes are made here, in the page's own JavaScript, the
+// same as typing `video.playbackRate = 2` in the console. Players that wrap
+// these properties (to keep their own state, or to pause the video when the
+// speed changes behind their back) see the change through their wrapper; set
+// from the extension's isolated world it would bypass them. Registered before
+// any page script, so the page never sees these events.
+window.addEventListener(
+  'bt-set',
+  (e) => {
+    const m = e.composedPath()[0];
+    if (!(m instanceof HTMLMediaElement)) return;
+    e.stopImmediatePropagation();
+    e.preventDefault(); // tells the controller the change was made here
+    try {
+      const [prop, value] = JSON.parse(String((e as CustomEvent).detail)) as ['playbackRate' | 'currentTime', number];
+      if (prop === 'playbackRate' || prop === 'currentTime') m[prop] = value;
+    } catch {
+      // the page refused (or threw): the controller sets it directly
+    }
+  },
+  true,
+);
+
 // Netflix: seeking by setting currentTime stops playback with an error, so the
 // controller asks for seeks here and they go through Netflix's own player.
 if (/(^|\.)netflix\.com$/.test(location.hostname)) {

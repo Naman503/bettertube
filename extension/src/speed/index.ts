@@ -177,7 +177,23 @@ function setRate(m: HTMLMediaElement, rate: number) {
   rate = round(clamp(rate));
   if (m.playbackRate === rate) return;
   stateOf(m).ownRate = rate;
-  m.playbackRate = rate;
+  pageSet(m, 'playbackRate', rate);
+}
+
+/**
+ * Sets a media property through the page's own JavaScript (speed/main.ts),
+ * like the console does, so players that wrap it stay in step instead of
+ * resetting the speed or pausing. Set directly when that isn't possible
+ * (helper missing, media off the page) or the page didn't take the value.
+ */
+function pageSet(m: HTMLMediaElement, prop: 'playbackRate' | 'currentTime', value: number) {
+  if (m.isConnected) {
+    const e = new CustomEvent('bt-set', { detail: JSON.stringify([prop, value]), bubbles: true, cancelable: true, composed: true });
+    m.dispatchEvent(e);
+    // currentTime reads back rounded to the media's own clock: close is done.
+    if (e.defaultPrevented && Math.abs(m[prop] - value) < (prop === 'currentTime' ? 0.5 : 0.0005)) return;
+  }
+  m[prop] = value;
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -470,7 +486,7 @@ const IS_NETFLIX = /(^|\.)netflix\.com$/.test(location.hostname);
 function seekTo(m: HTMLMediaElement, time: number) {
   const t = Math.max(0, Math.min(m.duration || Infinity, time));
   if (IS_NETFLIX) document.dispatchEvent(new CustomEvent('bt-netflix-seek', { detail: JSON.stringify(Math.round(t * 1000)) }));
-  else m.currentTime = t;
+  else pageSet(m, 'currentTime', t);
 }
 
 function run(action: SpeedAction, m: HTMLMediaElement, value: number, via: Via | 'overlay_panel' = 'key') {
